@@ -1,83 +1,100 @@
 #!/usr/bin/env node
+import { Command } from 'commander';
+import { Client } from '@cozy-blog/notion-client';
+import { fetchAndSavePageData } from './dump-page';
+import { syncAllPages } from './sync-all-pages';
+import dotenv from 'dotenv';
+import * as path from 'path';
 
-import { Command } from "commander";
-import { Client } from "@cozy-blog/notion-client";
-import { extractPageIdFromUrl } from "./page-id-extractor";
-import * as path from "path";
-import { fetchAndSavePageData } from "./dump-page";
-import typia from "typia";
-
-const DEFAULT_OUTPUT_DIR = "notion-data";
-const DEFAULT_IMAGE_OUT_DIR = "public/notion-data";
-
-interface CLIOptions {
-  page: string;
-  auth: string;
-  dir?: string;
-  imageDir?: string;
-}
+dotenv.config({ path: path.join(process.cwd(), '.env') });
 
 const program = new Command();
 
 program
   .name('npresso')
-  .description('CLI tool for downloading Notion pages and their assets')
-  .version('0.0.2')
-  
-program
-  .requiredOption(
-    '--page <pageUrl>', 
-    'Notion page ID or URL (e.g., myblog/page-id-123 or just page-id-123). Note: You don\'t need to include "https://www.notion.so/"'
-  )
-  .requiredOption(
-    '--auth <authToken>', 
-    'Notion API integration token (See tutorial: https://notionpresso.com/en/tutorial, or create one at https://www.notion.so/my-integrations)'
-  )
-  .option(
-    '--dir <dir>', 
-    'Directory where the page content will be saved',
-    'notion-data'
-  )
-  .option(
-    '--image-dir <dir>',
-    'Directory where the page images will be saved',
-    'public/notion-data'
-  )
-  .addHelpText('after', `
-Example:
-  $ npresso --page myblog/page-id-123 --auth secret_token...
-  $ npresso --page page-id-123 --auth secret_token... --dir custom-dir --image-dir images
-  `);
+  .description('NotionPresso CLI - Export Notion pages to JSON')
+  .version('1.0.0')
+  .option('--all', 'Get all accessible pages')
+  .option('--page <pageUrl>', 'Specific page URL or ID')
+  .option('--auth <token>', 'Notion API token (or set NOTION_API_SECRET env var)')
+  .option('--output-dir <dir>', 'Output directory for JSON files', 'notion-data')
+  .option('--image-dir <dir>', 'Output  directory for images', 'public/notion-data');
 
-program.parse(process.argv);
+program.parse();
 
 const options = program.opts();
 
-if (!typia.is<CLIOptions>(options)) {
-  console.error("Invalid options", options);
-  process.exit(1);
-}
-
-const pageId = extractPageIdFromUrl(options.page);
-
-const outputDir = path.join(process.cwd(), options.dir || DEFAULT_OUTPUT_DIR);
-
-const imageOutDir = path.join(
-  process.cwd(),
-  options.imageDir || DEFAULT_IMAGE_OUT_DIR,
-  pageId,
-);
-
-const client = new Client({ auth: options.auth });
-
-/**
- * fetch and save page data
- */
-(async () => {
+async function main() {
   try {
-    await fetchAndSavePageData({ client, pageId, outputDir, imageOutDir });
-  } catch (error: any) {
-    console.error("Error fetching page data:", error.message);
+    const apiToken = options.auth || process.env.NOTION_API_SECRET;
+
+    if (!apiToken) {
+      console.error('❌ Error: No API token provided.');
+      console.error('   Set NOTION_API_SECRET environment variable or use --auth option');
+      console.error('   Example: npresso --auth your_api_token');
+      process.exit(1);
+    }
+
+    const client = new Client({
+      auth: apiToken,
+    });
+
+    if (options.all) {
+      await syncAllPages(client, options.outputDir, options.imageDir);
+    } else if (options.page) {
+      const pageId = extractPageId(options.page);
+
+      const result = await fetchAndSavePageData({
+        client,
+        pageId,
+        outputDir: options.outputDir,
+        imageOutDir: options.imageDir,
+        checkExisting: true,
+      });
+
+      if (result.skipped) {
+        console.log('✅ Page is up to date');
+      } else {
+        console.log(`📥 Processing: ${result.title}`);
+        console.log('✅ Page processing completed!');
+      }
+    } else {
+      console.error('❌ Error: Either --all or --page option is required');
+      console.error('   Examples:');
+      console.error('   npresso --all');
+      console.error('   npresso --page your-page-url');
+      process.exit(1);
+    }
+  } catch (error) {
+    console.error('❌ Unexpected error:', error);
     process.exit(1);
   }
-})();
+}
+
+function extractPageId(pageUrl: string): string {
+  const uuidPattern = /([a-f0-9]{32})/i;
+  const match = pageUrl.match(uuidPattern);
+
+  if (match) {
+    return match[1];
+  }
+
+  const hyphenUuidPattern = /([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i;
+  const hyphenMatch = pageUrl.match(hyphenUuidPattern);
+
+  if (hyphenMatch) {
+    return hyphenMatch[1].replace(/-/g, '');
+  }
+
+  const parts = pageUrl.split('-');
+  if (parts.length > 0) {
+    const lastPart = parts[parts.length - 1];
+    if (/^[a-f0-9]{32}$/i.test(lastPart)) {
+      return lastPart;
+    }
+  }
+
+  return pageUrl;
+}
+
+main();
